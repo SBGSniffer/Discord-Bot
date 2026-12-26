@@ -87,6 +87,7 @@ unban_ban_cache_lock = asyncio.Lock()
 target_voice_channel_id: Optional[int] = None
 startup_was_instant_restart: Optional[bool] = None
 voice_restore_task: Optional[asyncio.Task] = None
+voice_watchdog_task: Optional[asyncio.Task] = None
 STARTUP_DEFAULT_ACTIVITY_TYPE = "watching"
 STARTUP_DEFAULT_ACTIVITY_TEXT = "Trapped in the Phantom Realm"
 RESTART_NOTIFY_PATH = PROJECT_ROOT / ".restart_notify.json"

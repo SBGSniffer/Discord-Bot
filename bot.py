@@ -15,6 +15,8 @@ intents.voice_states = True
 intents.members = True
 intents.message_content = True
 
+VOICE_RECONNECT_WATCHDOG_INTERVAL_SECONDS = 60
+
 
 class SnifferBot(commands.Bot):
     async def setup_hook(self):
@@ -38,6 +40,48 @@ runtime.client = bot
 runtime.tree = bot.tree
 runtime.intents = intents
 admin_cog_module = None
+
+
+async def restore_voice_connection_if_needed():
+    try:
+        state = runtime.load_state()
+    except (OSError, json.JSONDecodeError):
+        logging.warning(
+            "Could not read saved voice channel for the reconnect watchdog.",
+            exc_info=True,
+        )
+        return
+
+    if (
+        not isinstance(state, dict)
+        or state.get("target_voice_channel_id") is None
+    ):
+        return
+    if any(voice_client.is_connected() for voice_client in bot.voice_clients):
+        return
+
+    admin_cog = bot.get_cog("AdminCog")
+    if admin_cog is None:
+        admin_cog = runtime._compatibility_admin_cog
+    if admin_cog is None:
+        return
+
+    restore_task = runtime.voice_restore_task
+    if restore_task is not None and not restore_task.done():
+        return
+
+    runtime.voice_restore_task = asyncio.create_task(
+        admin_cog.restore_saved_voice_connection()
+    )
+    await runtime.voice_restore_task
+
+
+async def voice_reconnect_watchdog():
+    while not bot.is_closed():
+        await asyncio.sleep(VOICE_RECONNECT_WATCHDOG_INTERVAL_SECONDS)
+        if bot.is_closed():
+            return
+        await restore_voice_connection_if_needed()
 
 
 @bot.event
@@ -70,6 +114,13 @@ async def on_ready():
             runtime.voice_restore_task = asyncio.create_task(
                 admin_cog.restore_saved_voice_connection()
             )
+    if (
+        runtime.voice_watchdog_task is None
+        or runtime.voice_watchdog_task.done()
+    ):
+        runtime.voice_watchdog_task = asyncio.create_task(
+            voice_reconnect_watchdog()
+        )
 
     if not runtime.whois_view_registered and admin_cog is not None:
         view = admin_cog_module.WhoIsView()
@@ -146,6 +197,10 @@ if __name__ != "__main__":
     runtime.admin_cog_module = admin_cog_module
     runtime.main = main
     runtime.on_ready = on_ready
+    runtime.restore_voice_connection_if_needed = (
+        restore_voice_connection_if_needed
+    )
+    runtime.voice_reconnect_watchdog = voice_reconnect_watchdog
     runtime.bind_compatibility_api(bot)
     sys.modules[__name__] = runtime
 else:
@@ -154,6 +209,10 @@ else:
     runtime.admin_cog_module = admin_cog_module
     runtime.main = main
     runtime.on_ready = on_ready
+    runtime.restore_voice_connection_if_needed = (
+        restore_voice_connection_if_needed
+    )
+    runtime.voice_reconnect_watchdog = voice_reconnect_watchdog
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s: %(message)s",

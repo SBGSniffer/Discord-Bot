@@ -844,6 +844,7 @@ class AdminCog(commands.Cog):
         await interaction.response.defer(ephemeral=True)
         state_names = (
             "startup_was_instant_restart", "voice_restore_task",
+            "voice_watchdog_task",
             "target_voice_channel_id", "ACTIVE_SCRIPT_RUNS",
             "WELCOME_BACKGROUND", "WELCOME_BANNER_DATA", "WELCOME_BANNER_PATH",
             "WELCOME_CHANNEL_ID", "OWNER_ROLE_IDS", "ALLOWED_ROLE_IDS",
@@ -2318,15 +2319,10 @@ class AdminCog(commands.Cog):
         if runtime.target_voice_channel_id != expected_channel_id:
             return
 
-        channel = runtime.client.get_channel(expected_channel_id)
-        if channel is None:
-            logging.warning(
-                "Cannot auto-rejoin voice channel %s; it is not cached.",
-                expected_channel_id,
-            )
-            return
-
         try:
+            channel = runtime.client.get_channel(expected_channel_id)
+            if channel is None:
+                channel = await self.bot.fetch_channel(expected_channel_id)
             voice_client = member.guild.voice_client
             if voice_client and voice_client.is_connected():
                 if voice_client.channel.id != expected_channel_id:

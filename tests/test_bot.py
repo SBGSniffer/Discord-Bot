@@ -2847,7 +2847,9 @@ class ActivityCommandTests(unittest.IsolatedAsyncioTestCase):
     async def test_ready_restores_saved_voice_connection(self):
         previous_sync_state = bot.commands_synced
         previous_target = bot.target_voice_channel_id
+        previous_watchdog_task = bot.voice_watchdog_task
         bot.commands_synced = True
+        bot.voice_watchdog_task = None
         guild = SimpleNamespace(voice_client=None)
         voice_connect_started = asyncio.Event()
         release_voice_connect = asyncio.Event()
@@ -2904,20 +2906,34 @@ class ActivityCommandTests(unittest.IsolatedAsyncioTestCase):
                                             timeout=1,
                                         )
                                         voice_task = bot.voice_restore_task
+                                        watchdog_task = bot.voice_watchdog_task
                                         voice_task_was_backgrounded = (
                                             voice_task is not None
                                             and not voice_task.done()
+                                        )
+                                        watchdog_task_was_started = (
+                                            watchdog_task is not None
+                                            and not watchdog_task.done()
                                         )
                                         release_voice_connect.set()
                                         if voice_task is not None:
                                             await voice_task
 
                 self.assertTrue(voice_task_was_backgrounded)
+                self.assertTrue(watchdog_task_was_started)
                 get_channel.assert_called_once_with(456)
                 channel.connect.assert_awaited_once_with(reconnect=True)
                 change_presence.assert_not_awaited()
                 self.assertEqual(bot.target_voice_channel_id, 456)
         finally:
+            watchdog_task = bot.voice_watchdog_task
+            if watchdog_task is not None and not watchdog_task.done():
+                watchdog_task.cancel()
+                await asyncio.gather(
+                    watchdog_task,
+                    return_exceptions=True,
+                )
+            bot.voice_watchdog_task = previous_watchdog_task
             bot.commands_synced = previous_sync_state
             bot.target_voice_channel_id = previous_target
 
@@ -4611,6 +4627,109 @@ class VoiceCommandTests(unittest.IsolatedAsyncioTestCase):
         sleep.assert_awaited_once_with(5)
         channel.connect.assert_awaited_once_with(reconnect=True)
         member.guild.me.edit.assert_not_awaited()
+
+    async def test_auto_rejoins_using_uncached_channel_fetch(self):
+        channel = SimpleNamespace(id=456, connect=AsyncMock())
+        member = SimpleNamespace(
+            id=1,
+            guild=SimpleNamespace(
+                voice_client=None,
+                me=SimpleNamespace(edit=AsyncMock()),
+            ),
+        )
+        before = SimpleNamespace(channel=channel)
+        after = SimpleNamespace(channel=None)
+
+        with patch.object(bot, "target_voice_channel_id", 456):
+            with patch.object(
+                bot.discord.Client,
+                "user",
+                new_callable=PropertyMock,
+            ) as client_user:
+                client_user.return_value = SimpleNamespace(id=1)
+                with patch.object(
+                    bot.client,
+                    "get_channel",
+                    return_value=None,
+                ) as get_channel:
+                    with patch.object(
+                        bot.client,
+                        "fetch_channel",
+                        new_callable=AsyncMock,
+                        return_value=channel,
+                    ) as fetch_channel:
+                        with patch(
+                            "bot.asyncio.sleep",
+                            new_callable=AsyncMock,
+                        ):
+                            await bot.on_voice_state_update(
+                                member,
+                                before,
+                                after,
+                            )
+
+        get_channel.assert_called_once_with(456)
+        fetch_channel.assert_awaited_once_with(456)
+        channel.connect.assert_awaited_once_with(reconnect=True)
+
+    async def test_voice_watchdog_restores_when_no_voice_client_is_connected(
+        self,
+    ):
+        admin_cog = SimpleNamespace(
+            restore_saved_voice_connection=AsyncMock()
+        )
+
+        with patch.object(
+            bot,
+            "load_state",
+            return_value={"target_voice_channel_id": 456},
+        ):
+            with patch.object(
+                bot.SnifferBot,
+                "voice_clients",
+                new_callable=PropertyMock,
+                return_value=[],
+            ):
+                with patch.object(
+                    bot.client,
+                    "get_cog",
+                    return_value=admin_cog,
+                ):
+                    with patch.object(bot, "voice_restore_task", None):
+                        await bot.restore_voice_connection_if_needed()
+                        restore_task = bot.voice_restore_task
+                        await restore_task
+
+        admin_cog.restore_saved_voice_connection.assert_awaited_once_with()
+
+    async def test_voice_watchdog_skips_an_active_voice_connection(self):
+        admin_cog = SimpleNamespace(
+            restore_saved_voice_connection=AsyncMock()
+        )
+        voice_client = SimpleNamespace(
+            is_connected=Mock(return_value=True)
+        )
+
+        with patch.object(
+            bot,
+            "load_state",
+            return_value={"target_voice_channel_id": 456},
+        ):
+            with patch.object(
+                bot.SnifferBot,
+                "voice_clients",
+                new_callable=PropertyMock,
+                return_value=[voice_client],
+            ):
+                with patch.object(
+                    bot.client,
+                    "get_cog",
+                    return_value=admin_cog,
+                ):
+                    with patch.object(bot, "voice_restore_task", None):
+                        await bot.restore_voice_connection_if_needed()
+
+        admin_cog.restore_saved_voice_connection.assert_not_awaited()
 
 
 if __name__ == "__main__":
