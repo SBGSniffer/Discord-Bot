@@ -21,3 +21,5 @@ monitor.log.*
 .restart_notify.json
 
 state.json
+
+data/state.json
