@@ -3169,7 +3169,7 @@ class ActivityCommandTests(unittest.IsolatedAsyncioTestCase):
         self.state["activity_config"] = {
             "enabled": True,
             "type": "",
-            "text": "",
+            "text": "Trapped In Phantom Realm",
         }
         self.state["activity_started_at"] = 1700000000123
         webhook = SimpleNamespace(edit_message=AsyncMock())
