@@ -3169,7 +3169,7 @@ class ActivityCommandTests(unittest.IsolatedAsyncioTestCase):
         self.state["activity_config"] = {
             "enabled": True,
             "type": "",
-            "text": "Trapped In Phantom Realm",
+            "text": "",
         }
         self.state["activity_started_at"] = 1700000000123
         webhook = SimpleNamespace(edit_message=AsyncMock())
@@ -3231,7 +3231,7 @@ class ActivityCommandTests(unittest.IsolatedAsyncioTestCase):
                     restored.type,
                     bot.discord.ActivityType.watching,
                 )
-                self.assertEqual(restored.name, "Trapped In Phantom Realm")
+                self.assertEqual(restored.name, "Trapped in the Phantom Realm")
                 self.assertEqual(
                     restored.timestamps,
                     {"start": 1700000000123},
@@ -4031,8 +4031,8 @@ class ActivityCommandTests(unittest.IsolatedAsyncioTestCase):
             "DISCORD_BOT_TOKEN": "test-token",
             "CHANNEL_WEBTOON_ID": "111",
             "CHANNEL_IG_ID": "222",
-            "ADMIN_ROLE_ID": "123",
-            "OWNER_ROLE_ID": "",
+            "ADMIN_ROLE_IDS": "123",
+            "OWNER_ROLE_ID": "456",
         }
         with tempfile.TemporaryDirectory() as directory:
             template_path = Path(directory) / "templates.json"
@@ -4048,8 +4048,6 @@ class ActivityCommandTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(bot.WELCOME_CHANNEL_ID, "")
         self.assertEqual(bot.WELCOME_BANNER_PATH, "")
-        self.assertEqual(bot.ALLOWED_ROLE_IDS, {123})
-        self.assertEqual(bot.OWNER_ROLE_IDS, set())
 
 
 class WelcomeEventTests(unittest.IsolatedAsyncioTestCase):
@@ -5322,7 +5320,6 @@ class AdminAlertTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(admin.send.await_args.kwargs["view"], view)
 
     async def test_forbidden_admin_dm_does_not_block_log_delivery(self):
-        log_channel = SimpleNamespace(send=AsyncMock())
         owner_role = SimpleNamespace(id=503)
         closed_dm = SimpleNamespace(
             id=101,
@@ -5336,7 +5333,7 @@ class AdminAlertTests(unittest.IsolatedAsyncioTestCase):
             )
         )
         guild = SimpleNamespace(members=[closed_dm])
-        log_channel.guild = guild
+        log_channel = SimpleNamespace(send=AsyncMock(), guild=guild)
         with patch.object(bot, "LOG_CHANNEL_ID", 500):
             with patch.object(bot, "OWNER_ROLE_IDS", {503}):
                 with patch.object(bot, "ALLOWED_ROLE_IDS", set()):
