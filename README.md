@@ -168,12 +168,15 @@ CHANNEL_WEBTOON_ID=
 CHANNEL_IG_ID=
 ADMIN_ROLE_IDS=
 OWNER_ROLE_ID=
+LOG_CHANNEL_ID=1581267516829728779
 ```
 
-`ADMIN_ROLE_IDS` and `OWNER_ROLE_ID` accept comma-separated role IDs. The
-remaining settings are optional and cover welcome messages, auto-role,
-`#about-sbg`, custom button emojis, announcement role pings, Instagram session
-access, and activity images or streaming URLs. Keep `.env` private.
+`ADMIN_ROLE_IDS` and `OWNER_ROLE_ID` accept comma-separated role IDs. Admin
+alerts post to `LOG_CHANNEL_ID` and DM all human members holding an owner role;
+if no owner role is configured, the configured admin role(s) are used. Other
+optional settings cover welcome messages, auto-role, `#about-sbg`, custom
+button emojis, announcement role pings, Instagram session access, and activity
+images or streaming URLs. Keep `.env` private.
 
 `WELCOME_BANNER_PATH` can point to a local image or an HTTP(S) image URL. The
 `assets/welcome_banner.jpg` file is the bundled fallback; `/admin set_banner`

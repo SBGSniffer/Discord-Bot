@@ -64,6 +64,7 @@ EMOJI_IDS = (
 )
 ALLOWED_ROLE_IDS: set[int] = set()
 OWNER_ROLE_IDS: set[int] = set()
+LOG_CHANNEL_ID: Optional[int] = None
 ACTIVE_SCRIPT_RUNS: set[str] = set()
 RUN_SCRIPT_FILES = {
     "arsip_webtoon": "scripts/arsip_webtoon.py",
@@ -87,6 +88,14 @@ target_voice_channel_id: Optional[int] = None
 startup_was_instant_restart: Optional[bool] = None
 voice_restore_task: Optional[asyncio.Task] = None
 voice_watchdog_task: Optional[asyncio.Task] = None
+voice_connection_lock = asyncio.Lock()
+voice_keepalive_task: Optional[asyncio.Task] = None
+voice_keepalive_client = None
+voice_reconnect_task: Optional[asyncio.Task] = None
+heartbeat_task: Optional[asyncio.Task] = None
+voice_channel_was_occupied = False
+voice_admin_alert_last_sent_at: Optional[float] = None
+voice_admin_alert_task: Optional[asyncio.Task] = None
 STARTUP_DEFAULT_ACTIVITY_TYPE = "watching"
 STARTUP_DEFAULT_ACTIVITY_TEXT = "Trapped in the Phantom Realm"
 RESTART_NOTIFY_PATH = PROJECT_ROOT / ".restart_notify.json"
@@ -104,6 +113,105 @@ whois_view_registered = False
 _compatibility_cog = None
 _compatibility_admin_cog = None
 _compatibility_moderation_cog = None
+
+
+async def send_admin_alert(bot, container):
+    async def send_to_log_channel():
+        if LOG_CHANNEL_ID is None:
+            return
+        try:
+            channel = bot.get_channel(LOG_CHANNEL_ID)
+            if channel is None:
+                channel = await bot.fetch_channel(LOG_CHANNEL_ID)
+            await channel.send(view=container)
+        except (
+            discord.Forbidden,
+            discord.HTTPException,
+            asyncio.TimeoutError,
+            OSError,
+        ):
+            logging.warning(
+                "Could not send an admin alert to log channel %s.",
+                LOG_CHANNEL_ID,
+                exc_info=True,
+            )
+
+    async def send_to_member(member):
+        try:
+            await member.send(view=container)
+        except (
+            discord.Forbidden,
+            discord.HTTPException,
+            asyncio.TimeoutError,
+            OSError,
+        ):
+            logging.warning(
+                "Could not send an admin alert to member %s.",
+                member.id,
+                exc_info=True,
+            )
+
+    async def send_to_role_members():
+        role_ids = OWNER_ROLE_IDS or ALLOWED_ROLE_IDS
+        if not role_ids:
+            logging.warning(
+                "No owner or admin role IDs are configured for alerts."
+            )
+            return
+
+        log_channel = (
+            bot.get_channel(LOG_CHANNEL_ID)
+            if LOG_CHANNEL_ID is not None
+            else None
+        )
+        target_guild = getattr(log_channel, "guild", None)
+        guilds = (
+            [target_guild]
+            if target_guild is not None
+            else getattr(bot, "guilds", ())
+        )
+        recipients = {}
+        for guild in guilds:
+            for member in getattr(guild, "members", ()):
+                if getattr(member, "bot", False):
+                    continue
+                if any(
+                    role.id in role_ids
+                    for role in getattr(member, "roles", ())
+                ):
+                    recipients[member.id] = member
+        await asyncio.gather(
+            *(send_to_member(member) for member in recipients.values())
+        )
+
+    await asyncio.gather(
+        send_to_log_channel(),
+        send_to_role_members(),
+    )
+
+
+def read_recent_log_tail(max_chars=1400):
+    log_path = DATA_DIR / "bot.log"
+    try:
+        lines = log_path.read_text(
+            encoding="utf-8",
+            errors="replace",
+        ).splitlines()[-15:]
+    except OSError:
+        logging.warning(
+            "Could not read recent bot logs for an admin alert.",
+            exc_info=True,
+        )
+        lines = ["Log file is unavailable."]
+
+    text = "\n".join(lines) or "No log lines are available."
+    if len(text) > max_chars:
+        marker = "[...truncated...]\n"
+        text = text[-(max_chars - len(marker)):]
+        if "\n" in text:
+            text = text.split("\n", 1)[1]
+        text = marker + text
+    return f"```text\n{text}\n```"
 
 
 def get_welcome_background():
@@ -471,18 +579,34 @@ async def run_instagram_check():
 def load_config_from_environment():
     global ALLOWED_ROLE_IDS, OWNER_ROLE_IDS
     global WELCOME_CHANNEL_ID, WELCOME_BANNER_PATH
+    global LOG_CHANNEL_ID
     load_dotenv(override=True)
     owner_role_ids = [
         role_id.strip()
         for role_id in os.getenv("OWNER_ROLE_ID", "").split(",")
+        if role_id.strip()
     ]
-    if not owner_role_ids or any(
-        not role_id.isdigit() for role_id in owner_role_ids
-    ):
-        raise RuntimeError(
-            "OWNER_ROLE_ID must contain at least one numeric Discord role ID."
+    invalid_owner_role_ids = [
+        role_id for role_id in owner_role_ids if not role_id.isdigit()
+    ]
+    if invalid_owner_role_ids:
+        logging.warning(
+            "OWNER_ROLE_ID contains invalid role IDs; ignoring them."
         )
-    OWNER_ROLE_IDS = {int(role_id) for role_id in owner_role_ids}
+    OWNER_ROLE_IDS = {
+        int(role_id)
+        for role_id in owner_role_ids
+        if role_id.isdigit()
+    }
+    log_channel_id = os.getenv("LOG_CHANNEL_ID", "").strip()
+    if log_channel_id and log_channel_id.isdigit():
+        LOG_CHANNEL_ID = int(log_channel_id)
+    else:
+        LOG_CHANNEL_ID = None
+        if log_channel_id:
+            logging.warning(
+                "LOG_CHANNEL_ID must be a numeric Discord channel ID."
+            )
 
     for key in (
         "DISCORD_BOT_TOKEN",
@@ -498,14 +622,20 @@ def load_config_from_environment():
     activate_welcome_banner_path(
         saved_banner_path or configured_banner_path
     )
+    admin_role_ids = [
+        role_id.strip()
+        for environment_key in ("ADMIN_ROLE_IDS", "ADMIN_ROLE_ID")
+        for role_id in os.getenv(environment_key, "").split(",")
+        if role_id.strip()
+    ]
     ALLOWED_ROLE_IDS = {
-        int(role_id.strip())
-        for role_id in os.getenv("ADMIN_ROLE_IDS", "").split(",")
-        if role_id.strip().isdigit()
+        int(role_id)
+        for role_id in admin_role_ids
+        if role_id.isdigit()
     }
     if not ALLOWED_ROLE_IDS:
         raise RuntimeError(
-            "ADMIN_ROLE_IDS must contain at least one numeric Discord role ID."
+            "ADMIN_ROLE_IDS or ADMIN_ROLE_ID must contain a numeric Discord role ID."
         )
 
     for key in ("CHANNEL_WEBTOON_ID", "CHANNEL_IG_ID"):

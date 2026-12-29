@@ -10,9 +10,11 @@ import re
 import sys
 import time
 import zipfile
+from datetime import datetime
 from pathlib import Path
 from typing import Optional
 from urllib.parse import unquote, urlparse
+from zoneinfo import ZoneInfo
 
 import aiohttp
 import discord
@@ -35,7 +37,54 @@ from utils.banner_maker import (
     inspect_uploaded_welcome_banner,
     welcome_banner_guardrail_message,
 )
-from utils.components_v2 import build_ping_card, format_mom_reference
+from utils.components_v2 import (
+    build_admin_alert_card,
+    build_ping_card,
+    format_mom_reference,
+)
+
+VOICE_KEEPALIVE_INTERVAL_SECONDS = 15
+VOICE_RECONNECT_INITIAL_DELAY_SECONDS = 0.2
+VOICE_RECONNECT_MAX_DELAY_SECONDS = 10
+VOICE_REGION_ROTATION = ("japan", "hongkong", "india", None)
+VOICE_ADMIN_ALERT_RATE_LIMIT_SECONDS = 600
+VOICE_OPUS_SILENCE_PACKET = b"\xf8\xff\xfe"
+
+
+async def _voice_keepalive_loop(voice_client):
+    while voice_client.is_connected():
+        await asyncio.sleep(VOICE_KEEPALIVE_INTERVAL_SECONDS)
+        if voice_client.is_connected():
+            try:
+                voice_client.send_audio_packet(
+                    VOICE_OPUS_SILENCE_PACKET,
+                    encode=False,
+                )
+            except (
+                discord.DiscordException,
+                asyncio.TimeoutError,
+                OSError,
+                RuntimeError,
+            ):
+                logging.exception("Voice Opus silence keepalive failed.")
+
+
+def _start_voice_keepalive(voice_client):
+    if (
+        runtime.voice_keepalive_client is voice_client
+        and runtime.voice_keepalive_task is not None
+        and not runtime.voice_keepalive_task.done()
+    ):
+        return
+
+    previous_task = runtime.voice_keepalive_task
+    if previous_task is not None and not previous_task.done():
+        previous_task.cancel()
+    runtime.voice_keepalive_client = voice_client
+    runtime.voice_keepalive_task = asyncio.create_task(
+        _voice_keepalive_loop(voice_client)
+    )
+
 
 def update_voice_target_state(channel_id):
     state = runtime.load_state()
@@ -929,6 +978,153 @@ class AdminCog(commands.Cog):
         )
         self.bot.tree.add_command(self.edit_message_context_menu)
 
+    async def _connect_voice_channel(self, channel, guild=None):
+        guild = guild or channel.guild
+        async with runtime.voice_connection_lock:
+            voice_client = guild.voice_client
+            if voice_client and voice_client.is_connected():
+                if voice_client.channel.id != channel.id:
+                    await voice_client.move_to(channel)
+            else:
+                if voice_client:
+                    await voice_client.disconnect(force=True)
+                voice_client = await channel.connect(
+                    self_deaf=True,
+                    reconnect=False,
+                )
+
+            _start_voice_keepalive(voice_client)
+            return voice_client
+
+    async def _reconnect_voice_channel(self, channel_id):
+        delay = VOICE_RECONNECT_INITIAL_DELAY_SECONDS
+        consecutive_failures = 0
+        current_region = None
+        region_initialized = False
+        await asyncio.sleep(delay)
+
+        while runtime.target_voice_channel_id == channel_id:
+            channel = None
+            attempted_connect = False
+            try:
+                channel = self.bot.get_channel(channel_id)
+                if channel is None:
+                    channel = await self.bot.fetch_channel(channel_id)
+                if not region_initialized:
+                    current_region = getattr(
+                        getattr(channel, "rtc_region", None),
+                        "value",
+                        getattr(channel, "rtc_region", None),
+                    )
+                    region_initialized = True
+                attempted_connect = True
+                await self._connect_voice_channel(channel)
+                logging.info(
+                    "👃 *Sniff sniff...* Rejoined voice channel %s.",
+                    channel_id,
+                )
+                return
+            except (
+                discord.DiscordException,
+                asyncio.TimeoutError,
+                OSError,
+                RuntimeError,
+            ):
+                logging.exception(
+                    "Failed to auto-rejoin voice channel %s; "
+                    "retrying in %.1f seconds.",
+                    channel_id,
+                    delay,
+                )
+                if attempted_connect:
+                    consecutive_failures += 1
+                    if consecutive_failures % 3 == 0:
+                        self._schedule_voice_admin_alert(
+                            "Voice reconnection outage"
+                        )
+                        try:
+                            region_index = VOICE_REGION_ROTATION.index(
+                                current_region
+                            )
+                        except ValueError:
+                            region_index = -1
+                        next_region = VOICE_REGION_ROTATION[
+                            (region_index + 1) % len(VOICE_REGION_ROTATION)
+                        ]
+                        try:
+                            await channel.edit(rtc_region=next_region)
+                        except (discord.Forbidden, discord.HTTPException):
+                            logging.exception(
+                                "Could not rotate the voice region for "
+                                "channel %s.",
+                                channel_id,
+                            )
+                        else:
+                            current_region = next_region
+                        continue
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, VOICE_RECONNECT_MAX_DELAY_SECONDS)
+
+    def _schedule_voice_admin_alert(self, title):
+        now = time.monotonic()
+        last_alert = runtime.voice_admin_alert_last_sent_at
+        if (
+            last_alert is not None
+            and now - last_alert < VOICE_ADMIN_ALERT_RATE_LIMIT_SECONDS
+        ):
+            return
+
+        runtime.voice_admin_alert_last_sent_at = now
+        timestamp = datetime.now(ZoneInfo("Asia/Jakarta")).strftime(
+            "%Y-%m-%d %H:%M:%S WIB"
+        )
+        description = (
+            f"**Timestamp:** {timestamp}\n\n"
+            f"**Recent bot logs:**\n{runtime.read_recent_log_tail()}"
+        )
+        runtime.voice_admin_alert_task = asyncio.create_task(
+            runtime.send_admin_alert(
+                self.bot,
+                build_admin_alert_card(title, description),
+            )
+        )
+
+    def _track_voice_channel_occupancy(self, member, before, after):
+        target_channel_id = runtime.target_voice_channel_id
+        if target_channel_id is None:
+            return
+
+        before_channel = before.channel
+        after_channel = after.channel
+        if (
+            after_channel is not None
+            and after_channel.id == target_channel_id
+        ):
+            runtime.voice_channel_was_occupied = True
+
+        if (
+            before_channel is None
+            or before_channel.id != target_channel_id
+            or (
+                after_channel is not None
+                and after_channel.id == target_channel_id
+            )
+            or not runtime.voice_channel_was_occupied
+        ):
+            return
+
+        members = getattr(before_channel, "members", None)
+        if members is None:
+            return
+        if any(
+            getattr(channel_member, "id", None) != member.id
+            for channel_member in members
+        ):
+            return
+
+        runtime.voice_channel_was_occupied = False
+        self._schedule_voice_admin_alert("Voice channel reset")
+
     async def cog_unload(self):
         for view in (*self.persistent_views, *self.whois_views):
             view.stop()
@@ -1511,6 +1707,11 @@ class AdminCog(commands.Cog):
         state_names = (
             "startup_was_instant_restart", "voice_restore_task",
             "voice_watchdog_task",
+            "voice_connection_lock", "voice_keepalive_task",
+            "voice_keepalive_client", "voice_reconnect_task",
+            "heartbeat_task", "voice_channel_was_occupied",
+            "voice_admin_alert_last_sent_at", "voice_admin_alert_task",
+            "LOG_CHANNEL_ID",
             "target_voice_channel_id", "ACTIVE_SCRIPT_RUNS",
             "WELCOME_BACKGROUND", "WELCOME_BANNER_DATA", "WELCOME_BANNER_PATH",
             "WELCOME_CHANNEL_ID", "OWNER_ROLE_IDS", "ALLOWED_ROLE_IDS",
@@ -2321,6 +2522,7 @@ class AdminCog(commands.Cog):
             return
 
         runtime.target_voice_channel_id = channel.id
+        runtime.voice_channel_was_occupied = True
         await interaction.response.send_message(
             "👃 *Sniff sniff...* sniffing yo aroma first...",
             ephemeral=True,
@@ -2333,11 +2535,7 @@ class AdminCog(commands.Cog):
             )
         )
         try:
-            voice_client = interaction.guild.voice_client
-            if voice_client:
-                await voice_client.move_to(channel)
-            else:
-                await channel.connect(reconnect=True)
+            await self._connect_voice_channel(channel, interaction.guild)
         except (
             discord.DiscordException,
             asyncio.TimeoutError,
@@ -2347,6 +2545,7 @@ class AdminCog(commands.Cog):
             logging.exception("Failed to join voice channel %s.", channel.id)
             if runtime.target_voice_channel_id == channel.id:
                 runtime.target_voice_channel_id = None
+                runtime.voice_channel_was_occupied = False
                 try:
                     update_voice_target_state(None)
                 except (OSError, ValueError, TypeError):
@@ -2382,6 +2581,7 @@ class AdminCog(commands.Cog):
             return
 
         runtime.target_voice_channel_id = None
+        runtime.voice_channel_was_occupied = False
         state_saved = True
         try:
             update_voice_target_state(None)
@@ -2406,7 +2606,8 @@ class AdminCog(commands.Cog):
 
         await interaction.response.defer(ephemeral=True)
         try:
-            await voice_client.disconnect(force=True)
+            async with runtime.voice_connection_lock:
+                await voice_client.disconnect(force=True)
         except (
             discord.DiscordException,
             asyncio.TimeoutError,
@@ -2437,6 +2638,7 @@ class AdminCog(commands.Cog):
             saved_channel_id = state.get("target_voice_channel_id")
             if saved_channel_id is None:
                 runtime.target_voice_channel_id = None
+                runtime.voice_channel_was_occupied = False
                 return
 
             channel_id = int(saved_channel_id)
@@ -2453,18 +2655,15 @@ class AdminCog(commands.Cog):
                 return
 
             runtime.target_voice_channel_id = channel_id
-            voice_client = channel.guild.voice_client
-            if voice_client and voice_client.is_connected():
-                if voice_client.channel.id != channel_id:
-                    await voice_client.move_to(channel)
-            else:
-                if voice_client:
-                    await voice_client.disconnect(force=True)
-                await channel.connect(reconnect=True)
+            runtime.voice_channel_was_occupied = bool(
+                getattr(channel, "members", ())
+            )
+            await self._connect_voice_channel(channel)
             logging.info(
                 "👃 *Sniff sniff...* Reconnected to saved voice channel %s.",
                 channel_id,
             )
+            return True
         except (
             discord.DiscordException,
             asyncio.TimeoutError,
@@ -2478,6 +2677,7 @@ class AdminCog(commands.Cog):
                 "Could not restore the saved voice connection.",
                 exc_info=True,
             )
+            return False
 
     async def restore_saved_activity(
         self,
@@ -2771,46 +2971,32 @@ class AdminCog(commands.Cog):
 
     @commands.Cog.listener()
     async def on_voice_state_update(self, member, before, after):
+        self._track_voice_channel_occupancy(member, before, after)
+        expected_channel_id = runtime.target_voice_channel_id
         if (
             runtime.client.user is None
             or member.id != runtime.client.user.id
+            or expected_channel_id is None
             or before.channel is None
-            or after.channel is not None
-            or runtime.target_voice_channel_id is None
+            or before.channel.id != expected_channel_id
+            or (
+                after.channel is not None
+                and after.channel.id == expected_channel_id
+            )
         ):
             return
 
-        expected_channel_id = runtime.target_voice_channel_id
-        await asyncio.sleep(5)
-        if runtime.target_voice_channel_id != expected_channel_id:
-            return
-
+        reconnect_task = runtime.voice_reconnect_task
+        if reconnect_task is None or reconnect_task.done():
+            reconnect_task = asyncio.create_task(
+                self._reconnect_voice_channel(expected_channel_id)
+            )
+            runtime.voice_reconnect_task = reconnect_task
         try:
-            channel = runtime.client.get_channel(expected_channel_id)
-            if channel is None:
-                channel = await self.bot.fetch_channel(expected_channel_id)
-            voice_client = member.guild.voice_client
-            if voice_client and voice_client.is_connected():
-                if voice_client.channel.id != expected_channel_id:
-                    await voice_client.move_to(channel)
-            else:
-                if voice_client:
-                    await voice_client.disconnect(force=True)
-                await channel.connect(reconnect=True)
-            logging.info(
-                "👃 *Sniff sniff...* Rejoined voice channel %s.",
-                expected_channel_id,
-            )
-        except (
-            discord.DiscordException,
-            asyncio.TimeoutError,
-            OSError,
-            RuntimeError,
-        ):
-            logging.exception(
-                "Failed to auto-rejoin voice channel %s.",
-                expected_channel_id,
-            )
+            await reconnect_task
+        finally:
+            if runtime.voice_reconnect_task is reconnect_task:
+                runtime.voice_reconnect_task = None
 
 async def setup(bot):
     await bot.add_cog(AdminCog(bot))

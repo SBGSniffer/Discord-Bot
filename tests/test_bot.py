@@ -3249,9 +3249,15 @@ class ActivityCommandTests(unittest.IsolatedAsyncioTestCase):
         voice_connect_started = asyncio.Event()
         release_voice_connect = asyncio.Event()
 
-        async def wait_to_connect(reconnect):
+        connected_voice_client = SimpleNamespace(
+            is_connected=Mock(return_value=False),
+            send_audio_packet=Mock(),
+        )
+
+        async def wait_to_connect(self_deaf, reconnect):
             voice_connect_started.set()
             await release_voice_connect.wait()
+            return connected_voice_client
 
         channel = SimpleNamespace(
             id=456,
@@ -3317,7 +3323,10 @@ class ActivityCommandTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(voice_task_was_backgrounded)
                 self.assertTrue(watchdog_task_was_started)
                 get_channel.assert_called_once_with(456)
-                channel.connect.assert_awaited_once_with(reconnect=True)
+                channel.connect.assert_awaited_once_with(
+                    self_deaf=True,
+                    reconnect=False,
+                )
                 change_presence.assert_not_awaited()
                 self.assertEqual(bot.target_voice_channel_id, 456)
         finally:
@@ -4022,8 +4031,8 @@ class ActivityCommandTests(unittest.IsolatedAsyncioTestCase):
             "DISCORD_BOT_TOKEN": "test-token",
             "CHANNEL_WEBTOON_ID": "111",
             "CHANNEL_IG_ID": "222",
-            "ADMIN_ROLE_IDS": "123",
-            "OWNER_ROLE_ID": "456",
+            "ADMIN_ROLE_ID": "123",
+            "OWNER_ROLE_ID": "",
         }
         with tempfile.TemporaryDirectory() as directory:
             template_path = Path(directory) / "templates.json"
@@ -4039,6 +4048,8 @@ class ActivityCommandTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(bot.WELCOME_CHANNEL_ID, "")
         self.assertEqual(bot.WELCOME_BANNER_PATH, "")
+        self.assertEqual(bot.ALLOWED_ROLE_IDS, {123})
+        self.assertEqual(bot.OWNER_ROLE_IDS, set())
 
 
 class WelcomeEventTests(unittest.IsolatedAsyncioTestCase):
@@ -4781,10 +4792,14 @@ class VoiceCommandTests(unittest.IsolatedAsyncioTestCase):
         return interaction
 
     async def test_join_connects_without_changing_voice_mute_state(self):
+        connected_voice_client = SimpleNamespace(
+            is_connected=Mock(return_value=False),
+            send_audio_packet=Mock(),
+        )
         channel = SimpleNamespace(
             id=456,
             name="Lounge",
-            connect=AsyncMock(),
+            connect=AsyncMock(return_value=connected_voice_client),
         )
         interaction = self.make_interaction([123], channel=channel)
         saved_state = {
@@ -4813,7 +4828,10 @@ class VoiceCommandTests(unittest.IsolatedAsyncioTestCase):
                 "target_voice_channel_id": 456,
             }
         )
-        channel.connect.assert_awaited_once_with(reconnect=True)
+        channel.connect.assert_awaited_once_with(
+            self_deaf=True,
+            reconnect=False,
+        )
         interaction.guild.me.edit.assert_not_awaited()
         interaction.response.send_message.assert_awaited_once_with(
             "👃 *Sniff sniff...* sniffing yo aroma first...",
@@ -4905,13 +4923,15 @@ class VoiceCommandTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_auto_rejoins_after_unexpected_disconnect(self):
-        channel = SimpleNamespace(id=456, connect=AsyncMock())
+        guild = SimpleNamespace(voice_client=None)
+        channel = SimpleNamespace(id=456, guild=guild, connect=AsyncMock())
+        channel.connect.return_value = SimpleNamespace(
+            is_connected=Mock(return_value=False),
+            send_audio_packet=Mock(),
+        )
         member = SimpleNamespace(
             id=1,
-            guild=SimpleNamespace(
-                voice_client=None,
-                me=SimpleNamespace(edit=AsyncMock()),
-            ),
+            guild=guild,
         )
         before = SimpleNamespace(channel=channel)
         after = SimpleNamespace(channel=None)
@@ -4929,18 +4949,22 @@ class VoiceCommandTests(unittest.IsolatedAsyncioTestCase):
                     with patch("bot.asyncio.sleep", new_callable=AsyncMock) as sleep:
                         await bot.on_voice_state_update(member, before, after)
 
-        sleep.assert_awaited_once_with(5)
-        channel.connect.assert_awaited_once_with(reconnect=True)
-        member.guild.me.edit.assert_not_awaited()
+        sleep.assert_awaited_once_with(0.2)
+        channel.connect.assert_awaited_once_with(
+            self_deaf=True,
+            reconnect=False,
+        )
 
     async def test_auto_rejoins_using_uncached_channel_fetch(self):
-        channel = SimpleNamespace(id=456, connect=AsyncMock())
+        guild = SimpleNamespace(voice_client=None)
+        channel = SimpleNamespace(id=456, guild=guild, connect=AsyncMock())
+        channel.connect.return_value = SimpleNamespace(
+            is_connected=Mock(return_value=False),
+            send_audio_packet=Mock(),
+        )
         member = SimpleNamespace(
             id=1,
-            guild=SimpleNamespace(
-                voice_client=None,
-                me=SimpleNamespace(edit=AsyncMock()),
-            ),
+            guild=guild,
         )
         before = SimpleNamespace(channel=channel)
         after = SimpleNamespace(channel=None)
@@ -4975,7 +4999,133 @@ class VoiceCommandTests(unittest.IsolatedAsyncioTestCase):
 
         get_channel.assert_called_once_with(456)
         fetch_channel.assert_awaited_once_with(456)
-        channel.connect.assert_awaited_once_with(reconnect=True)
+        channel.connect.assert_awaited_once_with(
+            self_deaf=True,
+            reconnect=False,
+        )
+
+    async def test_voice_keepalive_sends_opus_silence_every_15_seconds(self):
+        voice_client = SimpleNamespace(
+            is_connected=Mock(side_effect=[True, True, False]),
+            send_audio_packet=Mock(),
+        )
+
+        with patch("bot.asyncio.sleep", new_callable=AsyncMock) as sleep:
+            await bot.admin_cog_module._voice_keepalive_loop(voice_client)
+
+        sleep.assert_awaited_once_with(15)
+        voice_client.send_audio_packet.assert_called_once_with(
+            b"\xf8\xff\xfe",
+            encode=False,
+        )
+
+    async def test_voice_reconnect_is_single_flight_with_200ms_delay(self):
+        yield_to_loop = asyncio.sleep
+        connect_started = asyncio.Event()
+        release_connect = asyncio.Event()
+        guild = SimpleNamespace(voice_client=None)
+        voice_client = SimpleNamespace(
+            is_connected=Mock(return_value=False),
+            send_audio_packet=Mock(),
+        )
+
+        async def connect(**kwargs):
+            connect_started.set()
+            await release_connect.wait()
+            return voice_client
+
+        channel = SimpleNamespace(
+            id=456,
+            guild=guild,
+            connect=AsyncMock(side_effect=connect),
+        )
+        member = SimpleNamespace(id=1, guild=guild)
+        before = SimpleNamespace(channel=channel)
+        after = SimpleNamespace(channel=None)
+
+        with patch.object(bot, "target_voice_channel_id", 456):
+            with patch.object(
+                bot.discord.Client,
+                "user",
+                new_callable=PropertyMock,
+            ) as client_user:
+                client_user.return_value = SimpleNamespace(id=1)
+                with patch.object(
+                    bot.client,
+                    "get_channel",
+                    return_value=channel,
+                ):
+                    with patch(
+                        "bot.asyncio.sleep",
+                        new_callable=AsyncMock,
+                    ) as sleep:
+                        first = asyncio.create_task(
+                            bot.on_voice_state_update(member, before, after)
+                        )
+                        await connect_started.wait()
+                        second = asyncio.create_task(
+                            bot.on_voice_state_update(member, before, after)
+                        )
+                        await yield_to_loop(0)
+                        release_connect.set()
+                        await asyncio.gather(first, second)
+
+        sleep.assert_awaited_once_with(0.2)
+        channel.connect.assert_awaited_once_with(
+            self_deaf=True,
+            reconnect=False,
+        )
+
+    async def test_voice_reconnect_rotates_region_after_three_failures(self):
+        connection_attempts = []
+        voice_client = SimpleNamespace(
+            is_connected=Mock(return_value=False),
+            send_audio_packet=Mock(),
+        )
+        guild = SimpleNamespace(voice_client=None)
+
+        async def connect(**kwargs):
+            connection_attempts.append("connect")
+            if connection_attempts.count("connect") <= 3:
+                raise RuntimeError("voice handshake failed")
+            return voice_client
+
+        async def edit(**kwargs):
+            connection_attempts.append(("edit", kwargs))
+
+        channel = SimpleNamespace(
+            id=456,
+            guild=guild,
+            rtc_region="japan",
+            connect=AsyncMock(side_effect=connect),
+            edit=AsyncMock(side_effect=edit),
+        )
+
+        with patch.object(bot, "target_voice_channel_id", 456):
+            with patch.object(bot.client, "get_channel", return_value=channel):
+                with patch("bot.asyncio.sleep", new_callable=AsyncMock) as sleep:
+                    await bot._compatibility_admin_cog._reconnect_voice_channel(
+                        456
+                    )
+
+        self.assertEqual(
+            connection_attempts,
+            [
+                "connect",
+                "connect",
+                "connect",
+                ("edit", {"rtc_region": "hongkong"}),
+                "connect",
+            ],
+        )
+        self.assertEqual(channel.connect.await_count, 4)
+        channel.edit.assert_awaited_once_with(rtc_region="hongkong")
+        self.assertEqual(
+            [call.args for call in sleep.await_args_list],
+            [(0.2,), (0.2,), (0.4,)],
+        )
+        if bot.voice_admin_alert_task is not None:
+            await bot.voice_admin_alert_task
 
     async def test_voice_watchdog_restores_when_no_voice_client_is_connected(
         self,
@@ -5035,6 +5185,177 @@ class VoiceCommandTests(unittest.IsolatedAsyncioTestCase):
                         await bot.restore_voice_connection_if_needed()
 
         admin_cog.restore_saved_voice_connection.assert_not_awaited()
+
+
+class AdminAlertTests(unittest.IsolatedAsyncioTestCase):
+    def assert_alert_text(self, view, *expected_text):
+        text = "\n".join(
+            child.content
+            for child in view.walk_children()
+            if isinstance(child, bot.discord.ui.TextDisplay)
+        )
+        for expected in expected_text:
+            self.assertIn(expected, text)
+        return text
+
+    async def test_downtime_recovery_alert_reaches_log_and_owner_dms(self):
+        owner_role = SimpleNamespace(id=501)
+        owners = [
+            SimpleNamespace(
+                id=101,
+                bot=False,
+                roles=[owner_role],
+                send=AsyncMock(),
+            ),
+            SimpleNamespace(
+                id=102,
+                bot=False,
+                roles=[owner_role],
+                send=AsyncMock(),
+            ),
+        ]
+        bot_member = SimpleNamespace(
+            id=103,
+            bot=True,
+            roles=[owner_role],
+            send=AsyncMock(),
+        )
+        guild = SimpleNamespace(members=[*owners, bot_member])
+        channel = SimpleNamespace(send=AsyncMock(), guild=guild)
+        last_seen = datetime.datetime.now(
+            datetime.timezone.utc
+        ) - datetime.timedelta(minutes=5)
+
+        with patch.object(bot, "LOG_CHANNEL_ID", 500):
+            with patch.object(bot, "OWNER_ROLE_IDS", {501}):
+                with patch.object(bot, "ALLOWED_ROLE_IDS", {502}):
+                    with patch.object(
+                        bot.client,
+                        "get_channel",
+                        return_value=channel,
+                    ):
+                        with patch.object(
+                            bot,
+                            "load_state",
+                            return_value={
+                                "last_heartbeat_ts": last_seen.isoformat()
+                            },
+                        ):
+                            with patch.object(
+                                bot,
+                                "read_recent_log_tail",
+                                return_value="```text\nrecent log\n```",
+                            ):
+                                await bot.send_downtime_recovery_alert()
+
+        channel.send.assert_awaited_once()
+        for owner in owners:
+            owner.send.assert_awaited_once()
+        bot_member.send.assert_not_awaited()
+        view = channel.send.await_args.kwargs["view"]
+        alert_text = self.assert_alert_text(
+            view,
+            "Last Seen Alive (WIB)",
+            "Estimated Downtime Duration",
+            "recent log",
+        )
+        self.assertLessEqual(len(alert_text), 2000)
+        for owner in owners:
+            self.assertIs(owner.send.await_args.kwargs["view"], view)
+
+    async def test_voice_channel_reset_alert_reaches_log_and_admin_dm(self):
+        member = SimpleNamespace(id=201)
+        channel = SimpleNamespace(id=456, members=[member])
+        admin_role = SimpleNamespace(id=502)
+        admin = SimpleNamespace(
+            id=202,
+            bot=False,
+            roles=[admin_role],
+            send=AsyncMock(),
+        )
+        guild = SimpleNamespace(members=[admin])
+        log_channel = SimpleNamespace(send=AsyncMock(), guild=guild)
+
+        with patch.object(bot, "target_voice_channel_id", 456):
+            with patch.object(bot, "voice_channel_was_occupied", True):
+                with patch.object(bot, "voice_admin_alert_last_sent_at", None):
+                    with patch.object(bot, "LOG_CHANNEL_ID", 500):
+                        with patch.object(bot, "OWNER_ROLE_IDS", set()):
+                            with patch.object(bot, "ALLOWED_ROLE_IDS", {502}):
+                                with patch.object(
+                                    bot.client,
+                                    "get_channel",
+                                    return_value=log_channel,
+                                ):
+                                    with patch.object(
+                                        bot,
+                                        "read_recent_log_tail",
+                                        return_value=(
+                                            "```text\nvoice log\n```"
+                                        ),
+                                    ):
+                                        before = SimpleNamespace(
+                                            channel=channel
+                                        )
+                                        after = SimpleNamespace(
+                                            channel=None
+                                        )
+                                        await (
+                                            bot._compatibility_admin_cog
+                                            .on_voice_state_update(
+                                                member,
+                                                before,
+                                                after,
+                                            )
+                                        )
+                                        await bot.voice_admin_alert_task
+
+        log_channel.send.assert_awaited_once()
+        admin.send.assert_awaited_once()
+        view = log_channel.send.await_args.kwargs["view"]
+        alert_text = self.assert_alert_text(
+            view,
+            "Voice channel reset",
+            "voice log",
+        )
+        self.assertLessEqual(len(alert_text), 2000)
+        self.assertIs(admin.send.await_args.kwargs["view"], view)
+
+    async def test_forbidden_admin_dm_does_not_block_log_delivery(self):
+        log_channel = SimpleNamespace(send=AsyncMock())
+        owner_role = SimpleNamespace(id=503)
+        closed_dm = SimpleNamespace(
+            id=101,
+            bot=False,
+            roles=[owner_role],
+            send=AsyncMock(
+                side_effect=bot.discord.Forbidden(
+                    Mock(status=403, reason="Forbidden"),
+                    "DMs are closed",
+                )
+            )
+        )
+        guild = SimpleNamespace(members=[closed_dm])
+        log_channel.guild = guild
+        with patch.object(bot, "LOG_CHANNEL_ID", 500):
+            with patch.object(bot, "OWNER_ROLE_IDS", {503}):
+                with patch.object(bot, "ALLOWED_ROLE_IDS", set()):
+                    with patch.object(
+                        bot.client,
+                        "get_channel",
+                        return_value=log_channel,
+                    ):
+                        with self.assertLogs(level="WARNING"):
+                            await bot.send_admin_alert(
+                                bot.client,
+                                components_v2.build_admin_alert_card(
+                                    "Test alert",
+                                    "Alert details",
+                                ),
+                            )
+
+        log_channel.send.assert_awaited_once()
+        closed_dm.send.assert_awaited_once()
 
 
 if __name__ == "__main__":

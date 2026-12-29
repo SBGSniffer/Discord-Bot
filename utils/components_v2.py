@@ -358,6 +358,19 @@ def build_ping_card(gateway_value, api_value, avatar_url):
     return layout
 
 
+def build_admin_alert_card(title, description):
+    layout = discord.ui.LayoutView(timeout=None)
+    layout.add_item(
+        discord.ui.Container(
+            discord.ui.TextDisplay(f"### ⚠️ {title}"),
+            discord.ui.Separator(),
+            discord.ui.TextDisplay(description),
+            accent_color=discord.Color(0xD92B2B),
+        )
+    )
+    return layout
+
+
 def lore_embed(title, description):
     return discord.Embed(
         title=title,

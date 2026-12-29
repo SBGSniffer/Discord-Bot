@@ -4,10 +4,14 @@ import logging
 import os
 import sys
 import time
+from datetime import datetime, timezone
 from logging.handlers import RotatingFileHandler
+from zoneinfo import ZoneInfo
 
 import discord
 from discord.ext import commands
+
+from utils.components_v2 import build_admin_alert_card
 
 import cogs.sniffer_cog as runtime
 
@@ -18,6 +22,9 @@ intents.members = True
 intents.message_content = True
 
 VOICE_RECONNECT_WATCHDOG_INTERVAL_SECONDS = 60
+HEARTBEAT_INTERVAL_SECONDS = 60
+DOWNTIME_ALERT_THRESHOLD_SECONDS = 90
+WIB_TIMEZONE = ZoneInfo("Asia/Jakarta")
 
 
 class _MaintenanceFileFilter(logging.Filter):
@@ -124,6 +131,89 @@ async def voice_reconnect_watchdog():
         await restore_voice_connection_if_needed()
 
 
+def _write_heartbeat():
+    state = runtime.load_state()
+    if not isinstance(state, dict):
+        raise ValueError("Saved tracker state must be a JSON object.")
+    state["last_heartbeat_ts"] = datetime.now(timezone.utc).isoformat()
+    runtime.save_state(state)
+
+
+async def heartbeat_loop():
+    while not bot.is_closed():
+        await asyncio.sleep(HEARTBEAT_INTERVAL_SECONDS)
+        if bot.is_closed():
+            return
+        try:
+            _write_heartbeat()
+        except (OSError, ValueError, TypeError):
+            logging.warning(
+                "Could not save the bot heartbeat.",
+                exc_info=True,
+            )
+
+
+def _format_downtime(seconds):
+    total_seconds = max(0, int(seconds))
+    days, remainder = divmod(total_seconds, 86400)
+    hours, remainder = divmod(remainder, 3600)
+    minutes, seconds = divmod(remainder, 60)
+    parts = []
+    if days:
+        parts.append(f"{days}d")
+    if hours or days:
+        parts.append(f"{hours}h")
+    if minutes or hours or days:
+        parts.append(f"{minutes}m")
+    parts.append(f"{seconds}s")
+    return " ".join(parts)
+
+
+async def send_downtime_recovery_alert():
+    try:
+        state = runtime.load_state()
+    except (OSError, ValueError, TypeError):
+        logging.warning(
+            "Could not read the last heartbeat for downtime recovery alert.",
+            exc_info=True,
+        )
+        return
+
+    last_heartbeat = state.get("last_heartbeat_ts")
+    if not isinstance(last_heartbeat, str) or not last_heartbeat.strip():
+        return
+    try:
+        last_seen = datetime.fromisoformat(
+            last_heartbeat.strip().replace("Z", "+00:00")
+        )
+    except ValueError:
+        logging.warning("Saved heartbeat timestamp is invalid.")
+        return
+    if last_seen.tzinfo is None:
+        last_seen = last_seen.replace(tzinfo=timezone.utc)
+
+    now = datetime.now(timezone.utc)
+    downtime_seconds = (
+        now - last_seen.astimezone(timezone.utc)
+    ).total_seconds()
+    if downtime_seconds <= DOWNTIME_ALERT_THRESHOLD_SECONDS:
+        return
+
+    last_seen_wib = last_seen.astimezone(WIB_TIMEZONE).strftime(
+        "%Y-%m-%d %H:%M:%S WIB"
+    )
+    description = (
+        f"**Last Seen Alive (WIB):** {last_seen_wib}\n"
+        f"**Estimated Downtime Duration:** "
+        f"{_format_downtime(downtime_seconds)}\n\n"
+        f"**Recent bot logs:**\n{runtime.read_recent_log_tail()}"
+    )
+    await runtime.send_admin_alert(
+        bot,
+        build_admin_alert_card("Bot recovered after downtime", description),
+    )
+
+
 @bot.event
 async def on_ready():
     is_first_ready = runtime.startup_was_instant_restart is None
@@ -135,6 +225,7 @@ async def on_ready():
             "Bot startup completed; logged in as %s.",
             bot.user,
         )
+        await send_downtime_recovery_alert()
 
     logging.info("👃 *Sniff sniff...* Logged in as %s", bot.user)
     logging.info(
@@ -142,6 +233,22 @@ async def on_ready():
         bot.intents.members,
         runtime.WELCOME_CHANNEL_ID,
     )
+
+    if runtime.heartbeat_task is None or runtime.heartbeat_task.done():
+        try:
+            _write_heartbeat()
+        except (OSError, ValueError, TypeError):
+            logging.warning(
+                "Could not save the initial bot heartbeat.",
+                exc_info=True,
+            )
+        runtime.heartbeat_task = asyncio.create_task(heartbeat_loop())
+
+    target_channel_id = runtime.target_voice_channel_id
+    if target_channel_id is not None:
+        target_channel = bot.get_channel(target_channel_id)
+        if target_channel is not None and hasattr(target_channel, "members"):
+            runtime.voice_channel_was_occupied = bool(target_channel.members)
 
     admin_cog = bot.get_cog("AdminCog")
     if admin_cog is None:
@@ -246,6 +353,8 @@ if __name__ != "__main__":
         restore_voice_connection_if_needed
     )
     runtime.voice_reconnect_watchdog = voice_reconnect_watchdog
+    runtime.heartbeat_loop = heartbeat_loop
+    runtime.send_downtime_recovery_alert = send_downtime_recovery_alert
     runtime.bind_compatibility_api(bot)
     sys.modules[__name__] = runtime
 else:
@@ -258,4 +367,6 @@ else:
         restore_voice_connection_if_needed
     )
     runtime.voice_reconnect_watchdog = voice_reconnect_watchdog
+    runtime.heartbeat_loop = heartbeat_loop
+    runtime.send_downtime_recovery_alert = send_downtime_recovery_alert
     main()
