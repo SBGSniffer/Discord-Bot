@@ -9,6 +9,7 @@ export const INSTAGRAM_USERNAME = "lilredbeany";
 const FIREFOX_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0";
 const INSTAGRAM_APP_ID = "936619743392459";
 const INSTAGRAM_HOME_URL = "https://www.instagram.com/";
+const PROFILE_INFO_COOLDOWN_MS = 30 * 60 * 1_000;
 const INSTALOADER_USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36";
 const PROFILE_URL = `https://www.instagram.com/${INSTAGRAM_USERNAME}/`;
 const PROFILE_COOKIES = "sessionid=; mid=; ig_pr=1; ig_vw=1920; csrftoken=; s_network=; ds_user_id=";
@@ -23,6 +24,7 @@ const INSTALOADER_PAGE_HEADERS = {
   "Sec-Fetch-Mode": "navigate",
   "Sec-Fetch-Site": "none",
 };
+let profileInfoCooldownUntil = 0;
 
 interface InstagramRequestContext {
   cookieHeader?: string;
@@ -294,51 +296,6 @@ function collectPostsFromPayload(value: unknown, posts: Map<string, InstagramPos
   for (const child of Object.values(value)) collectPostsFromPayload(child, posts);
 }
 
-function postsFromRenderedProfileHtml(html: string): InstagramPost[] {
-  const posts = postsFromEmbeddedScripts(html);
-  for (const payload of jsonScriptsFromHtml(html)) collectPostsFromPayload(payload, posts);
-
-  const $ = load(html);
-  $("a[href]").each((_index, element) => {
-    const href = $(element).attr("href") ?? "";
-    const shortcode = href.match(/\/(?:p|reel)\/([A-Za-z0-9_-]+)(?:\/|[?#]|$)/)?.[1];
-    if (!shortcode || shortcode.length < 8 || shortcode.includes("_")) return;
-
-    const card = $(element);
-    const imageUrls: string[] = [];
-    let caption = "";
-    card.find("img").each((_imageIndex, image) => {
-      const imageElement = $(image);
-      caption ||= imageElement.attr("alt") ?? "";
-      const srcset = imageElement.attr("srcset") ?? imageElement.attr("data-srcset") ?? "";
-      const srcsetCandidates = srcset.split(",").flatMap((candidate) => {
-        const [url, descriptor] = candidate.trim().split(/\s+/);
-        if (!url) return [];
-        const rank = Number.parseFloat(descriptor ?? "");
-        return [{ url, rank: Number.isFinite(rank) ? rank : 0 }];
-      });
-      srcsetCandidates.sort((left, right) => right.rank - left.rank);
-      const imageUrl = srcsetCandidates[0]?.url
-        ?? imageElement.attr("src")
-        ?? imageElement.attr("data-src")
-        ?? imageElement.attr("data-lazy-src");
-      if (imageUrl) imageUrls.push(new URL(imageUrl, PROFILE_URL).toString());
-    });
-    if (!imageUrls.length || posts.get(shortcode)?.imageUrls.length) return;
-
-    const dateText = card.find("time[datetime]").attr("datetime");
-    const date = dateText ? new Date(dateText) : new Date(0);
-    posts.set(shortcode, {
-      shortcode,
-      caption,
-      date: Number.isNaN(date.getTime()) ? new Date(0) : date,
-      imageUrls: [...new Set(imageUrls)].slice(0, 3),
-    });
-  });
-
-  return [...posts.values()].filter((post) => post.imageUrls.length > 0);
-}
-
 function extractProfileShortcodes(html: string): string[] {
   const shortcodes = new Set<string>();
   const addMatches = (text: string): void => {
@@ -443,88 +400,52 @@ async function fetchProfilePage(context: InstagramRequestContext): Promise<strin
   const html = await response.text();
   if (context.cookieHeader && !context.csrfToken) {
     const csrfToken = extractCsrfToken(response, html);
-    if (csrfToken) context.csrfToken = csrfToken;
+    if (csrfToken) {
+      context.csrfToken = csrfToken;
+      const cookies = context.cookieHeader.split(";").map((cookie) => cookie.trim())
+        .filter((cookie) => cookie && !/^csrftoken=/i.test(cookie));
+      context.cookieHeader = [...cookies, `csrftoken=${csrfToken}`].join("; ");
+    }
   }
   return html;
-}
-
-async function fetchInstagramPostsFromBrowser(
-  limit: number,
-  context: InstagramRequestContext,
-  launchBrowser: InstagramBrowserLauncher,
-): Promise<InstagramPost[]> {
-  const browser = await launchBrowser({
-    headless: true,
-    args: ["--no-sandbox", "--disable-setuid-sandbox"],
-  });
-  try {
-    const browserContext = await createAuthenticatedInstagramBrowserContext(browser, context);
-    const page = await browserContext.newPage();
-    const posts = new Map<string, InstagramPost>();
-    const responseErrors: unknown[] = [];
-    const responseTasks: Promise<void>[] = [];
-    const addPosts = (found: InstagramPost[]): void => {
-      for (const post of found) posts.set(post.shortcode, post);
-    };
-
-    page.on("response", (response) => {
-      if (!response.url().includes("/graphql/query")) return;
-      const task = (async (): Promise<void> => {
-        const contentType = response.headers()["content-type"]?.toLowerCase() ?? "";
-        if (!contentType.includes("json")) return;
-        const payload: unknown = await response.json();
-        collectPostsFromPayload(payload, posts);
-      })();
-      responseTasks.push(task.catch((error: unknown) => {
-        responseErrors.push(error);
-      }));
-    });
-
-    await page.goto(PROFILE_URL, { waitUntil: "domcontentloaded", timeout: 60_000 });
-    await page.waitForTimeout(1_000);
-    addPosts(postsFromRenderedProfileHtml(await page.content()));
-
-    let noProgress = 0;
-    for (let scroll = 0; scroll < 20 && posts.size < Math.max(1, limit) && noProgress < 2; scroll += 1) {
-      const previousCount = posts.size;
-      await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
-      await page.waitForTimeout(700);
-      addPosts(postsFromRenderedProfileHtml(await page.content()));
-      noProgress = posts.size === previousCount ? noProgress + 1 : 0;
-    }
-
-    let processed = 0;
-    while (processed < responseTasks.length) {
-      const batch = responseTasks.slice(processed);
-      processed = responseTasks.length;
-      await Promise.all(batch);
-    }
-    if (responseErrors.length) throw responseErrors[0];
-
-    const result = newestFirst([...posts.values()]).slice(0, Math.max(1, limit));
-    if (!result.length) throw new Error("Instagram browser profile fallback returned no posts.");
-    return result;
-  } finally {
-    await browser.close();
-  }
 }
 
 async function fetchInstagramPostsWithContext(
   limit: number,
   context: InstagramRequestContext,
-  launchBrowser: InstagramBrowserLauncher = (options) => chromium.launch(options),
 ): Promise<InstagramPost[]> {
-  const html = await fetchProfilePage(context);
-  const posts = await postsFromProfileHtml(html, context);
-  if (!posts.length) return fetchInstagramPostsFromBrowser(limit, context, launchBrowser);
+  let profileHtml: string | undefined;
+  if (context.cookieHeader && !context.csrfToken) profileHtml = await fetchProfilePage(context);
+
+  if (Date.now() >= profileInfoCooldownUntil) {
+    const webProfileUrl = new URL("https://www.instagram.com/api/v1/users/web_profile_info/");
+    webProfileUrl.searchParams.set("username", INSTAGRAM_USERNAME);
+    const response = await fetch(webProfileUrl, {
+      headers: instagramRequestHeaders(context, PROFILE_URL),
+      signal: AbortSignal.timeout(30_000),
+    });
+    if (response.status === 429) {
+      profileInfoCooldownUntil = Date.now() + PROFILE_INFO_COOLDOWN_MS;
+      console.warn("Instagram web_profile_info was rate-limited; falling back to profile HTML for 30 minutes.");
+    } else if (!response.ok) {
+      throw new Error(`Instagram web_profile_info request returned ${response.status}.`);
+    } else {
+      const payload = await responseJson(response);
+      if (payload !== undefined) {
+        const apiPosts = new Map<string, InstagramPost>();
+        collectPostsFromPayload(payload, apiPosts);
+        if (apiPosts.size) return newestFirst([...apiPosts.values()]).slice(0, Math.max(1, limit));
+      }
+    }
+  }
+
+  if (!profileHtml) profileHtml = await fetchProfilePage(context);
+  const posts = await postsFromProfileHtml(profileHtml, context);
   return newestFirst(posts).slice(0, Math.max(1, limit));
 }
 
-export async function fetchInstagramPosts(
-  limit = 5,
-  launchBrowser: InstagramBrowserLauncher = (options) => chromium.launch(options),
-): Promise<InstagramPost[]> {
-  return fetchInstagramPostsWithContext(limit, createInstagramRequestContext(), launchBrowser);
+export async function fetchInstagramPosts(limit = 5): Promise<InstagramPost[]> {
+  return fetchInstagramPostsWithContext(limit, createInstagramRequestContext());
 }
 
 function extractCsrfToken(response: Response, html: string): string | undefined {
@@ -537,6 +458,17 @@ function extractCsrfToken(response: Response, html: string): string | undefined 
   return load(html)("meta[name='csrf-token']").attr("content")
     ?? html.match(/["']csrf_token["']\s*:\s*["']([^"']+)["']/i)?.[1]
     ?? html.match(/csrftoken=([^;,\s"'\\]+)/i)?.[1];
+}
+
+async function responseJson(response: Response): Promise<unknown | undefined> {
+  const body = await response.text();
+  if (/^\s*(?:<!doctype\s+html\b|<html\b)/i.test(body)) return undefined;
+  try {
+    return JSON.parse(body) as unknown;
+  } catch (error) {
+    if (error instanceof SyntaxError) return undefined;
+    throw error;
+  }
 }
 
 function parseInstagramStory(value: unknown): InstagramStory {

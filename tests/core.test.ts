@@ -296,25 +296,39 @@ test("Instagram uses authenticated profile parsing and browser-cookie preview re
     requests += 1;
     const url = new URL(String(input));
     const headers = new Headers(init?.headers);
+    if (url.pathname === "/api/v1/users/web_profile_info/") {
+      assert.equal(url.searchParams.get("username"), "lilredbeany");
+      assert.match(headers.get("user-agent") ?? "", /Firefox\/133/);
+      assert.equal(headers.get("cookie"), "sessionid=123%3Atest-session; ds_user_id=123; csrftoken=csrf-cookie");
+      assert.equal(headers.get("x-csrftoken"), "csrf-cookie");
+      assert.equal(headers.get("x-ig-app-id"), "936619743392459");
+      return Response.json({ data: { user: { edge_owner_to_timeline_media: { edges: [] } } } }, { status: 200 });
+    }
     if (url.pathname === "/p/post1234/") {
       postPageRequests.push("post1234");
       assert.match(headers.get("user-agent") ?? "", /Firefox\/133/);
-      assert.equal(headers.get("cookie"), "sessionid=123%3Atest-session; ds_user_id=123");
       assert.equal(headers.get("x-ig-app-id"), "936619743392459");
       assert.equal(headers.get("x-asbd-id"), "359341");
-      assert.equal(headers.get("x-csrftoken"), null);
       const count = shortcodePageCounts.get("post1234") ?? 0;
       shortcodePageCounts.set("post1234", count + 1);
-      if (count === 0) return new Response(metadataHtml("post1234"), { status: 200 });
+      if (count === 0) {
+        assert.equal(headers.get("cookie"), "sessionid=123%3Atest-session; ds_user_id=123; csrftoken=csrf-cookie");
+        assert.equal(headers.get("x-csrftoken"), "csrf-cookie");
+        return new Response(metadataHtml("post1234"), { status: 200 });
+      }
+      assert.equal(headers.get("cookie"), "sessionid=123%3Atest-session; ds_user_id=123");
       return new Response(`<meta property="og:image" content="https://example.com/post1234-highres.jpg">`, { status: 200 });
     }
     if (url.pathname === "/p/reel4567/") {
       postPageRequests.push("reel4567");
       assert.match(headers.get("user-agent") ?? "", /Firefox\/133/);
-      assert.equal(headers.get("cookie"), "sessionid=123%3Atest-session; ds_user_id=123");
       const count = shortcodePageCounts.get("reel4567") ?? 0;
       shortcodePageCounts.set("reel4567", count + 1);
-      if (count === 0) return new Response(metadataHtml("reel4567"), { status: 200 });
+      if (count === 0) {
+        assert.equal(headers.get("cookie"), "sessionid=123%3Atest-session; ds_user_id=123; csrftoken=csrf-cookie");
+        return new Response(metadataHtml("reel4567"), { status: 200 });
+      }
+      assert.equal(headers.get("cookie"), "sessionid=123%3Atest-session; ds_user_id=123");
       return new Response("<html></html>", { status: 200 });
     }
     if (url.pathname === "/api/v1/oembed/") {
@@ -330,12 +344,15 @@ test("Instagram uses authenticated profile parsing and browser-cookie preview re
     assert.equal(headers.get("origin"), "https://www.instagram.com");
     assert.equal(headers.get("x-ig-app-id"), "936619743392459");
     assert.equal(headers.get("cookie"), "sessionid=123%3Atest-session; ds_user_id=123");
-    return new Response(profileHtml, { status: 200 });
+    return new Response(profileHtml, {
+      status: 200,
+      headers: { "set-cookie": "csrftoken=csrf-cookie; Path=/" },
+    });
   }) as typeof fetch;
 
   try {
     const posts = await fetchInstagramPosts(5);
-    assert.equal(requests, 3);
+    assert.equal(requests, 4);
     assert.equal(oembedRequests, 0);
     assert.deepEqual(postPageRequests, ["post1234", "reel4567"]);
     assert.equal(posts.find((post) => post.shortcode === "post1234")?.caption, "Full caption from profile JSON");
@@ -344,7 +361,7 @@ test("Instagram uses authenticated profile parsing and browser-cookie preview re
     assert.equal(posts.find((post) => post.shortcode === "reel4567")?.imageUrls[0], "https://example.com/reel4567-slide-1.jpg");
     assert.equal(await fetchInstagramPostPreview("post1234", process.env.IG_SESSIONID!), "https://example.com/post1234-highres.jpg");
     assert.equal(await fetchInstagramPostPreview("reel4567", process.env.IG_SESSIONID!), "https://example.com/reel4567-thumbnail.jpg");
-    assert.equal(requests, 6);
+    assert.equal(requests, 7);
     assert.equal(oembedRequests, 1);
     assert.deepEqual(postPageRequests, ["post1234", "reel4567", "post1234", "reel4567"]);
   } finally {
@@ -356,95 +373,32 @@ test("Instagram uses authenticated profile parsing and browser-cookie preview re
   }
 });
 
-test("Instagram falls back to authenticated Chromium GraphQL posts when HTTP profile data is empty", async () => {
+test("Instagram returns an empty post list when web profile and HTML have no posts", async () => {
   const originalFetch = globalThis.fetch;
   const previousCookie = process.env.IG_COOKIE;
   const previousSession = process.env.IG_SESSIONID;
   const cookie = "datr=datr; ig_did=device; mid=mid; csrftoken=csrf; ds_user_id=12345; sessionid=authenticated";
   process.env.IG_COOKIE = cookie;
   delete process.env.IG_SESSIONID;
-  let profileFetches = 0;
-  let browserClosed = false;
-  let receivedCookies: Array<{ name: string; value: string; domain: string }> = [];
-  let responseListener: ((response: {
-    url(): string;
-    headers(): Record<string, string>;
-    json(): Promise<unknown>;
-  }) => void) | undefined;
-  const graphqlPosts = [
-    {
-      code: "GraphPost01",
-      caption: { text: "Rendered profile caption one" },
-      taken_at: 1_700_000_100,
-      image_versions2: { candidates: [{ url: "https://example.com/rendered-one.jpg" }] },
-    },
-    {
-      code: "GraphPost02",
-      caption: { text: "Rendered profile caption two" },
-      taken_at: 1_700_000_200,
-      image_versions2: { candidates: [{ url: "https://example.com/rendered-two.jpg" }] },
-    },
-  ];
+  let requests = 0;
   globalThis.fetch = (async (input, init) => {
-    profileFetches += 1;
-    assert.equal(String(input), "https://www.instagram.com/lilredbeany/");
+    requests += 1;
+    const url = new URL(String(input));
     const headers = new Headers(init?.headers);
     assert.equal(headers.get("cookie"), cookie);
     assert.match(headers.get("user-agent") ?? "", /Firefox\/133/);
+    if (url.pathname === "/api/v1/users/web_profile_info/") {
+      assert.equal(url.searchParams.get("username"), "lilredbeany");
+      assert.equal(headers.get("x-csrftoken"), "csrf");
+      return Response.json({ data: { user: { edge_owner_to_timeline_media: { edges: [] } } } }, { status: 200 });
+    }
+    assert.equal(url.toString(), "https://www.instagram.com/lilredbeany/");
     return new Response("<html><body></body></html>", { status: 200 });
   }) as typeof fetch;
-  const page = {
-    on: (event: string, listener: typeof responseListener) => {
-      assert.equal(event, "response");
-      responseListener = listener;
-    },
-    goto: async (url: string) => {
-      assert.equal(url, "https://www.instagram.com/lilredbeany/");
-      responseListener?.({
-        url: () => "https://www.instagram.com/graphql/query/?query_hash=profile",
-        headers: () => ({ "content-type": "application/json" }),
-        json: async () => ({ data: { timeline: { edges: graphqlPosts.map((node) => ({ node })) } } }),
-      });
-    },
-    waitForTimeout: async () => {},
-    content: async () => "<html><body></body></html>",
-    evaluate: async () => {},
-  };
-  const fakeBrowser = {
-    newContext: async (options: { userAgent?: string }) => {
-      assert.match(options.userAgent ?? "", /Firefox\/133/);
-      return {
-        addCookies: async (cookies: Array<{ name: string; value: string; domain: string }>) => {
-          receivedCookies = cookies;
-        },
-        setExtraHTTPHeaders: async (headers: Record<string, string>) => {
-          assert.equal(headers["x-csrftoken"], "csrf");
-          assert.equal(headers["x-ig-app-id"], "936619743392459");
-        },
-        newPage: async () => page,
-      };
-    },
-    close: async () => {
-      browserClosed = true;
-    },
-  };
-  const launchBrowser = async (options: LaunchOptions): Promise<Browser> => {
-    assert.equal(options.headless, true);
-    assert.deepEqual(options.args, ["--no-sandbox", "--disable-setuid-sandbox"]);
-    return fakeBrowser as unknown as Browser;
-  };
 
   try {
-    const posts = await fetchInstagramPosts(2, launchBrowser);
-    assert.equal(profileFetches, 1);
-    assert.equal(posts.length, 2);
-    assert.equal(posts.find((post) => post.shortcode === "GraphPost01")?.caption, "Rendered profile caption one");
-    assert.equal(posts.find((post) => post.shortcode === "GraphPost01")?.imageUrls[0], "https://example.com/rendered-one.jpg");
-    assert.equal(posts.find((post) => post.shortcode === "GraphPost02")?.caption, "Rendered profile caption two");
-    assert.equal(posts.find((post) => post.shortcode === "GraphPost02")?.imageUrls[0], "https://example.com/rendered-two.jpg");
-    assert.equal(receivedCookies.length, 6);
-    assert.ok(receivedCookies.every((item) => item.domain === ".instagram.com"));
-    assert.equal(browserClosed, true);
+    assert.deepEqual(await fetchInstagramPosts(5), []);
+    assert.equal(requests, 2);
   } finally {
     globalThis.fetch = originalFetch;
     if (previousCookie === undefined) delete process.env.IG_COOKIE;
