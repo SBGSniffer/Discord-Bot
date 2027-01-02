@@ -410,8 +410,20 @@ test("Instagram Stories inject full cookies, collect GraphQL slides, and close C
     taken_at: 1_700_000_200,
     expiring_at: Math.floor(Date.now() / 1_000) + 3_600,
     video_versions: [
-      { url: "https://example.com/video-low.mp4", width: 640, height: 1136, bitrate: 100 },
-      { url: "https://example.com/video-high.mp4", width: 1080, height: 1920, bitrate: 500 },
+      {
+        url: "https://example.com/video-low.mp4",
+        thumbnail_url: "https://example.com/video-low.jpg",
+        width: 640,
+        height: 1136,
+        bitrate: 100,
+      },
+      {
+        url: "https://example.com/video-high.mp4",
+        thumbnail_url: "https://example.com/video-high.jpg",
+        width: 1080,
+        height: 1920,
+        bitrate: 500,
+      },
     ],
   };
   const thirdStory = {
@@ -507,12 +519,11 @@ test("Instagram Stories inject full cookies, collect GraphQL slides, and close C
     assert.equal(pageStories.length, 3);
     assert.equal(pageStories[0]?.id, "story-page_12345");
     assert.equal(pageStories[0]?.caption, "From the Stories page");
-    assert.deepEqual(pageStories[0]?.imageUrls, [
-      "https://example.com/story-highres.jpg",
-      "https://example.com/story-small.jpg",
-    ]);
+    assert.equal(pageStories[0]?.imageUrl, "https://example.com/story-highres.jpg");
     assert.equal(pageStories[1]?.id, "story-video_12345");
+    assert.equal(pageStories[1]?.imageUrl, "https://example.com/video-high.jpg");
     assert.equal(pageStories[1]?.videoUrl, "https://example.com/video-high.mp4");
+    assert.equal(pageStories[2]?.imageUrl, "https://example.com/story-third.jpg");
     assert.equal(pageStories[2]?.id, "story-third_12345");
     assert.equal(browserCookies.length, 7);
     assert.deepEqual(browserCookies.map((cookie) => cookie.name), [
@@ -535,8 +546,8 @@ test("Instagram Stories inject full cookies, collect GraphQL slides, and close C
 
 test("automatic Instagram story selection filters seen IDs while manual modes bypass them", () => {
   const stories: InstagramStory[] = [
-    { id: "story-old", permalinkId: "old", caption: "Old", date: new Date(1_000), imageUrls: [] },
-    { id: "story-new", permalinkId: "new", caption: "New", date: new Date(2_000), imageUrls: [] },
+    { id: "story-old", permalinkId: "old", caption: "Old", date: new Date(1_000) },
+    { id: "story-new", permalinkId: "new", caption: "New", date: new Date(2_000) },
   ];
   assert.deepEqual(selectInstagramStories(stories, ["story-new", "story-old"]), []);
   assert.deepEqual(

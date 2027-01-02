@@ -113,7 +113,7 @@ export interface InstagramStory {
   permalinkId: string;
   caption: string;
   date: Date;
-  imageUrls: string[];
+  imageUrl?: string | undefined;
   videoUrl?: string;
 }
 
@@ -423,12 +423,18 @@ function parseInstagramStory(value: unknown): InstagramStory {
       Number(right.width ?? 0) * Number(right.height ?? 0)
       - Number(left.width ?? 0) * Number(left.height ?? 0));
   const orderedCandidates = highestResolutionFirst(candidates);
-  const imageUrls = orderedCandidates
-    .flatMap((candidate) => typeof candidate.url === "string" ? [candidate.url] : [])
-    .slice(0, 3);
-  if (!imageUrls.length && typeof story.thumbnail_url === "string") imageUrls.push(story.thumbnail_url);
+  const imageUrl = orderedCandidates
+    .map((candidate) => candidate.url)
+    .find((url): url is string => typeof url === "string")
+    ?? (typeof story.thumbnail_url === "string" ? story.thumbnail_url : undefined);
   const videoVersions = Array.isArray(story.video_versions)
-    ? story.video_versions as Array<{ url?: unknown; width?: unknown; height?: unknown; bitrate?: unknown }>
+    ? story.video_versions as Array<{
+      url?: unknown;
+      thumbnail_url?: unknown;
+      width?: unknown;
+      height?: unknown;
+      bitrate?: unknown;
+    }>
     : [];
   const orderedVideos = [...videoVersions].sort((left, right) => {
     const resolution = Number(right.width ?? 0) * Number(right.height ?? 0)
@@ -436,12 +442,15 @@ function parseInstagramStory(value: unknown): InstagramStory {
     return resolution || Number(right.bitrate ?? 0) - Number(left.bitrate ?? 0);
   });
   const videoUrl = typeof orderedVideos[0]?.url === "string" ? orderedVideos[0].url : undefined;
+  const videoThumbnailUrl = typeof orderedVideos[0]?.thumbnail_url === "string"
+    ? orderedVideos[0].thumbnail_url
+    : undefined;
   return {
     id,
     permalinkId,
     caption,
     date: Number.isNaN(date.getTime()) ? new Date(0) : date,
-    imageUrls,
+    ...(imageUrl ?? videoThumbnailUrl ? { imageUrl: imageUrl ?? videoThumbnailUrl } : {}),
     ...(videoUrl ? { videoUrl } : {}),
   };
 }
@@ -610,7 +619,7 @@ async function publishInstagramStories(
       title: caption.split(/\r?\n/)[0]?.trim() || "Instagram Story",
       header,
       body,
-      imageUrls: story.imageUrls,
+      imageUrls: story.imageUrl ? [story.imageUrl] : [],
       sourceUrl: `https://www.instagram.com/stories/${INSTAGRAM_USERNAME}/${story.permalinkId}/`,
       sourceLabel: "📸 View Story",
       secondaryUrl: PROFILE_URL,
