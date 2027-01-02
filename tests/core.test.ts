@@ -353,6 +353,104 @@ test("Instagram uses authenticated profile parsing and browser-cookie preview re
   }
 });
 
+test("Instagram falls back to authenticated Chromium GraphQL posts when HTTP profile data is empty", async () => {
+  const originalFetch = globalThis.fetch;
+  const previousCookie = process.env.IG_COOKIE;
+  const previousSession = process.env.IG_SESSIONID;
+  const cookie = "datr=datr; ig_did=device; mid=mid; csrftoken=csrf; ds_user_id=12345; sessionid=authenticated";
+  process.env.IG_COOKIE = cookie;
+  delete process.env.IG_SESSIONID;
+  let profileFetches = 0;
+  let browserClosed = false;
+  let receivedCookies: Array<{ name: string; value: string; domain: string }> = [];
+  let responseListener: ((response: {
+    url(): string;
+    headers(): Record<string, string>;
+    json(): Promise<unknown>;
+  }) => void) | undefined;
+  const graphqlPosts = [
+    {
+      code: "GraphPost01",
+      caption: { text: "Rendered profile caption one" },
+      taken_at: 1_700_000_100,
+      image_versions2: { candidates: [{ url: "https://example.com/rendered-one.jpg" }] },
+    },
+    {
+      code: "GraphPost02",
+      caption: { text: "Rendered profile caption two" },
+      taken_at: 1_700_000_200,
+      image_versions2: { candidates: [{ url: "https://example.com/rendered-two.jpg" }] },
+    },
+  ];
+  globalThis.fetch = (async (input, init) => {
+    profileFetches += 1;
+    assert.equal(String(input), "https://www.instagram.com/lilredbeany/");
+    const headers = new Headers(init?.headers);
+    assert.equal(headers.get("cookie"), cookie);
+    assert.match(headers.get("user-agent") ?? "", /Firefox\/133/);
+    return new Response("<html><body></body></html>", { status: 200 });
+  }) as typeof fetch;
+  const page = {
+    on: (event: string, listener: typeof responseListener) => {
+      assert.equal(event, "response");
+      responseListener = listener;
+    },
+    goto: async (url: string) => {
+      assert.equal(url, "https://www.instagram.com/lilredbeany/");
+      responseListener?.({
+        url: () => "https://www.instagram.com/graphql/query/?query_hash=profile",
+        headers: () => ({ "content-type": "application/json" }),
+        json: async () => ({ data: { timeline: { edges: graphqlPosts.map((node) => ({ node })) } } }),
+      });
+    },
+    waitForTimeout: async () => {},
+    content: async () => "<html><body></body></html>",
+    evaluate: async () => {},
+  };
+  const fakeBrowser = {
+    newContext: async (options: { userAgent?: string }) => {
+      assert.match(options.userAgent ?? "", /Firefox\/133/);
+      return {
+        addCookies: async (cookies: Array<{ name: string; value: string; domain: string }>) => {
+          receivedCookies = cookies;
+        },
+        setExtraHTTPHeaders: async (headers: Record<string, string>) => {
+          assert.equal(headers["x-csrftoken"], "csrf");
+          assert.equal(headers["x-ig-app-id"], "936619743392459");
+        },
+        newPage: async () => page,
+      };
+    },
+    close: async () => {
+      browserClosed = true;
+    },
+  };
+  const launchBrowser = async (options: LaunchOptions): Promise<Browser> => {
+    assert.equal(options.headless, true);
+    assert.deepEqual(options.args, ["--no-sandbox", "--disable-setuid-sandbox"]);
+    return fakeBrowser as unknown as Browser;
+  };
+
+  try {
+    const posts = await fetchInstagramPosts(2, launchBrowser);
+    assert.equal(profileFetches, 1);
+    assert.equal(posts.length, 2);
+    assert.equal(posts.find((post) => post.shortcode === "GraphPost01")?.caption, "Rendered profile caption one");
+    assert.equal(posts.find((post) => post.shortcode === "GraphPost01")?.imageUrls[0], "https://example.com/rendered-one.jpg");
+    assert.equal(posts.find((post) => post.shortcode === "GraphPost02")?.caption, "Rendered profile caption two");
+    assert.equal(posts.find((post) => post.shortcode === "GraphPost02")?.imageUrls[0], "https://example.com/rendered-two.jpg");
+    assert.equal(receivedCookies.length, 6);
+    assert.ok(receivedCookies.every((item) => item.domain === ".instagram.com"));
+    assert.equal(browserClosed, true);
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (previousCookie === undefined) delete process.env.IG_COOKIE;
+    else process.env.IG_COOKIE = previousCookie;
+    if (previousSession === undefined) delete process.env.IG_SESSIONID;
+    else process.env.IG_SESSIONID = previousSession;
+  }
+});
+
 test("Instagram filters pinned posts older than the saved shortcode or timestamp", () => {
   const posts = [
     { shortcode: "A", caption: "Pinned", date: new Date(1_000), imageUrls: ["https://example.com/old.jpg"] },
