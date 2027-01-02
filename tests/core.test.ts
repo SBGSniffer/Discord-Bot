@@ -100,9 +100,10 @@ test("announcements start discussion threads from the sent message", async () =>
   const sentMessageId = "123456789012345678";
   const attachment = { id: "existing-image" };
   let threadDeleteCalls = 0;
+  const threadMessages: unknown[] = [];
   const thread = {
     id: sentMessageId,
-    send: async () => undefined,
+    send: async (message: unknown) => { threadMessages.push(message); },
     delete: async () => { threadDeleteCalls += 1; },
   };
   const sentMessage = {
@@ -146,6 +147,11 @@ test("announcements start discussion threads from the sent message", async () =>
       sourceUrl: "https://example.com/episode",
       sourceLabel: "Read",
       thread: true,
+      comments: Array.from({ length: 16 }, (_, index) => ({
+        author: `reader-${index}`,
+        body: `comment ${index}`,
+        likes: index,
+      })),
     });
 
     assert.deepEqual(startThreadOptions, {
@@ -160,6 +166,11 @@ test("announcements start discussion threads from the sent message", async () =>
     assert.match(editedComponents, /"style":5/);
     assert.match(editedComponents, /https:\/\/discord\.com\/channels\/987654321098765432\/123456789012345678/);
     assert.deepEqual(editOptions.attachments, [attachment]);
+    assert.equal(threadMessages.length, 3);
+    const threadMessagesJson = JSON.stringify(threadMessages);
+    assert.match(threadMessagesJson, /Top Comments #1–#15/);
+    assert.match(threadMessagesJson, /Top Comments #16–#16/);
+    assert.match(threadMessagesJson, /https:\/\/example\.com\/episode/);
     assert.equal((await loadState()).message_threads[sentMessageId], thread.id);
 
     const listeners = new Map<string, (...args: unknown[]) => unknown>();
@@ -381,6 +392,36 @@ test("Instagram returns an empty post list when web profile and HTML have no pos
   process.env.IG_COOKIE = cookie;
   delete process.env.IG_SESSIONID;
   let requests = 0;
+  let responseListener: ((response: {
+    url(): string;
+    headers(): Record<string, string>;
+    json(): Promise<unknown>;
+  }) => void) | undefined;
+  let browserClosed = false;
+  const page = {
+    on: (event: string, listener: typeof responseListener) => {
+      assert.equal(event, "response");
+      responseListener = listener;
+    },
+    goto: async (url: string) => {
+      assert.equal(url, "https://www.instagram.com/lilredbeany/");
+    },
+    waitForTimeout: async () => {},
+    content: async () => "<html><body></body></html>",
+    evaluate: async () => undefined,
+  };
+  const launchBrowser = async (options: LaunchOptions): Promise<Browser> => {
+    assert.equal(options.headless, true);
+    const browser = {
+      newContext: async () => ({
+        addCookies: async () => {},
+        setExtraHTTPHeaders: async () => {},
+        newPage: async () => page,
+      }),
+      close: async () => { browserClosed = true; },
+    };
+    return browser as unknown as Browser;
+  };
   globalThis.fetch = (async (input, init) => {
     requests += 1;
     const url = new URL(String(input));
@@ -397,8 +438,111 @@ test("Instagram returns an empty post list when web profile and HTML have no pos
   }) as typeof fetch;
 
   try {
-    assert.deepEqual(await fetchInstagramPosts(5), []);
+    assert.deepEqual(await fetchInstagramPosts(5, launchBrowser), []);
     assert.equal(requests, 2);
+    assert.equal(browserClosed, true);
+    assert.equal(responseListener !== undefined, true);
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (previousCookie === undefined) delete process.env.IG_COOKIE;
+    else process.env.IG_COOKIE = previousCookie;
+    if (previousSession === undefined) delete process.env.IG_SESSIONID;
+    else process.env.IG_SESSIONID = previousSession;
+  }
+});
+
+test("Instagram uses authenticated GraphQL fallback and extracts timeline comments", async () => {
+  const originalFetch = globalThis.fetch;
+  const previousCookie = process.env.IG_COOKIE;
+  const previousSession = process.env.IG_SESSIONID;
+  const cookie = "csrftoken=csrf; ds_user_id=12345; sessionid=authenticated";
+  process.env.IG_COOKIE = cookie;
+  delete process.env.IG_SESSIONID;
+  globalThis.fetch = (async (input) => {
+    const url = new URL(String(input));
+    assert.equal(url.pathname, "/api/v1/users/web_profile_info/");
+    return new Response("rate limited", { status: 429 });
+  }) as typeof fetch;
+  let browserClosed = false;
+  let browserCookies: Array<{ name: string; value: string }> = [];
+  const responseListener: { current: ((response: {
+    url(): string;
+    headers(): Record<string, string>;
+    json(): Promise<unknown>;
+  }) => void) | undefined } = { current: undefined };
+  const payload = {
+    data: {
+      xdt_api__v1__feed__user_timeline_graphql_connection: {
+        edges: [{
+          node: {
+            code: "GraphPost123",
+            caption: { text: "GraphQL caption" },
+            taken_at: 1_700_000_000,
+            image_versions2: { candidates: [{ url: "https://example.com/graph-post.jpg" }] },
+            edge_media_to_preview_comment: {
+              edges: [
+                { node: { owner: { username: "first-reader" }, text: "Top comment one", like_count: 7 } },
+                { node: { owner: { username: "second-reader" }, text: "Top comment two", like_count: 3 } },
+              ],
+            },
+          },
+        }],
+      },
+    },
+  };
+  const page = {
+    on: (event: string, listener: typeof responseListener.current) => {
+      assert.equal(event, "response");
+      responseListener.current = listener;
+    },
+    goto: async (url: string) => {
+      assert.equal(url, "https://www.instagram.com/lilredbeany/");
+      responseListener.current?.({
+        url: () => "https://www.instagram.com/graphql/query/?query_hash=timeline",
+        headers: () => ({ "content-type": "application/json; charset=utf-8" }),
+        json: async () => payload,
+      });
+    },
+    waitForTimeout: async () => {},
+    content: async () => "<html><body></body></html>",
+    evaluate: async () => undefined,
+  };
+  const launchBrowser = async (options: LaunchOptions): Promise<Browser> => {
+    assert.equal(options.headless, true);
+    assert.deepEqual(options.args, ["--no-sandbox", "--disable-setuid-sandbox"]);
+    return {
+      newContext: async (contextOptions: { userAgent?: string }) => {
+        assert.match(contextOptions.userAgent ?? "", /Firefox\/133/);
+        return {
+          addCookies: async (cookies: Array<{ name: string; value: string }>) => {
+            browserCookies = cookies;
+          },
+          setExtraHTTPHeaders: async (headers: Record<string, string>) => {
+            assert.equal(headers["x-csrftoken"], "csrf");
+            assert.equal(headers["x-ig-app-id"], "936619743392459");
+            assert.equal(headers["x-asbd-id"], "359341");
+            assert.equal(headers["x-requested-with"], "XMLHttpRequest");
+            assert.equal(headers.Origin, "https://www.instagram.com");
+          },
+          newPage: async () => page,
+        };
+      },
+      close: async () => { browserClosed = true; },
+    } as unknown as Browser;
+  };
+
+  try {
+    const posts = await fetchInstagramPosts(5, launchBrowser);
+    assert.equal(posts.length, 1);
+    assert.equal(posts[0]?.shortcode, "GraphPost123");
+    assert.equal(posts[0]?.caption, "GraphQL caption");
+    assert.deepEqual(posts[0]?.imageUrls, ["https://example.com/graph-post.jpg"]);
+    assert.deepEqual(posts[0]?.comments, [
+      { author: "first-reader", body: "Top comment one", likes: 7 },
+      { author: "second-reader", body: "Top comment two", likes: 3 },
+    ]);
+    assert.deepEqual(browserCookies.map((item) => item.name), ["csrftoken", "ds_user_id", "sessionid"]);
+    assert.equal(browserClosed, true);
   } finally {
     globalThis.fetch = originalFetch;
     if (previousCookie === undefined) delete process.env.IG_COOKIE;
