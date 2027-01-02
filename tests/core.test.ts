@@ -19,7 +19,7 @@ import {
 import { extractEpisodeId, scrapeEpisodes } from "../src/services/webtoonService.js";
 import { registerEvents } from "../src/events/registerEvents.js";
 import { hasAdminRole, hasOwnerRole } from "../src/utils/permissions.js";
-import { loadState, STATE_FILE } from "../src/utils/state.js";
+import { loadState, saveState, STATE_FILE } from "../src/utils/state.js";
 import sharp from "sharp";
 import gifenc from "gifenc";
 
@@ -168,6 +168,12 @@ test("announcements start discussion threads from the sent message", async () =>
         listeners.set(event, listener);
         return this;
       },
+      channels: {
+        fetch: async (id: string) => {
+          assert.equal(id, thread.id);
+          return { isThread: () => true, delete: thread.delete };
+        },
+      },
     } as unknown as Client;
     registerEvents(eventClient);
     const deleteHandler = listeners.get(Events.MessageDelete);
@@ -175,10 +181,7 @@ test("announcements start discussion threads from the sent message", async () =>
     await deleteHandler({
       id: sentMessageId,
       channelId: "111",
-      channel: { threads: { fetch: async (id: string) => {
-        assert.equal(id, thread.id);
-        return thread;
-      } } },
+      client: eventClient,
     } as unknown as Message);
     assert.equal(threadDeleteCalls, 1);
     assert.equal((await loadState()).message_threads[sentMessageId], undefined);
@@ -692,43 +695,76 @@ test("WHOIS main row keeps three buttons and Red's reply includes its link", asy
 test("deleting update-channel messages fetches the matching thread and ignores unknown threads", async () => {
   const previousWebtoonChannel = process.env.CHANNEL_WEBTOON_ID;
   const previousInstagramChannel = process.env.CHANNEL_IG_ID;
+  let previousState: Buffer | undefined;
+  try {
+    previousState = await readFile(STATE_FILE);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
   process.env.CHANNEL_WEBTOON_ID = "111";
   process.env.CHANNEL_IG_ID = "222";
+  const state = await loadState();
+  state.message_threads["message-mapped"] = "webtoon-thread";
+  state.message_threads["fallback-message"] = "missing";
+  await saveState(state);
   const listeners = new Map<string, (...args: unknown[]) => unknown>();
+  const fetchedIds: string[] = [];
+  const deletedIds: string[] = [];
   const client = {
     on(event: string, listener: (...args: unknown[]) => unknown) {
       listeners.set(event, listener);
       return this;
     },
-  } as unknown as Client;
-  registerEvents(client);
-  const fetchedIds: string[] = [];
-  const deletedIds: string[] = [];
-  const channel = {
-    threads: {
+    channels: {
       async fetch(id: string) {
         fetchedIds.push(id);
-        if (id === "missing") throw Object.assign(new Error("Unknown Channel"), { code: 10003 });
-        return { delete: async () => { deletedIds.push(id); } };
+        if (id === "missing" || id === "unmapped-missing") {
+          throw Object.assign(new Error("Unknown Channel"), { code: 10003 });
+        }
+        return {
+          isThread: () => true,
+          delete: async () => { deletedIds.push(id); },
+        };
       },
     },
-  };
+  } as unknown as Client;
+  registerEvents(client);
   const handler = listeners.get(Events.MessageDelete);
   assert.ok(handler);
 
   try {
-    for (const [id, channelId] of [["webtoon-thread", "111"], ["instagram-thread", "222"], ["missing", "111"]]) {
+    for (const [id, channelId] of [
+      ["message-mapped", "111"],
+      ["instagram-thread", "222"],
+      ["fallback-message", "111"],
+      ["unmapped-missing", "111"],
+    ]) {
       await handler({
         id,
         channelId,
-        channel,
+        client,
         thread: { delete: () => { throw new Error("Should not use cached thread."); } },
         author: { id: "not-the-bot" },
       } as unknown as Message);
     }
-    assert.deepEqual(fetchedIds, ["webtoon-thread", "instagram-thread", "missing"]);
-    assert.deepEqual(deletedIds, ["webtoon-thread", "instagram-thread"]);
+    assert.deepEqual(fetchedIds, [
+      "webtoon-thread",
+      "instagram-thread",
+      "missing",
+      "fallback-message",
+      "unmapped-missing",
+    ]);
+    assert.deepEqual(deletedIds, ["webtoon-thread", "instagram-thread", "fallback-message"]);
+    const latestState = await loadState();
+    assert.equal(latestState.message_threads["message-mapped"], undefined);
+    assert.equal(latestState.message_threads["fallback-message"], undefined);
   } finally {
+    if (previousState) await writeFile(STATE_FILE, previousState);
+    else {
+      await unlink(STATE_FILE).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== "ENOENT") throw error;
+      });
+    }
     if (previousWebtoonChannel === undefined) delete process.env.CHANNEL_WEBTOON_ID;
     else process.env.CHANNEL_WEBTOON_ID = previousWebtoonChannel;
     if (previousInstagramChannel === undefined) delete process.env.CHANNEL_IG_ID;
